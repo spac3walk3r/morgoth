@@ -56,6 +56,76 @@ except:
     using_mpi = False
 base_dir = os.environ.get("GBM_TRIGGER_DATA_DIR")
 
+
+# ---------------------------------------------------------------------------
+# Spectral-model switch for the TTE fit (validation experiments only).
+#   MORGOTH_TTE_SPECTRUM      unset / "band" -> the standard Band model, unchanged
+#                             "cpl_ep"       -> Cutoff_powerlaw_Ep with priors matched to the Band
+#                                               model (same K range at the same 100 keV pivot, same
+#                                               xp range, same alpha/index range)
+#   MORGOTH_TTE_ALPHA_BOUNDS  unset -> alpha (Band) / index (cpl_ep) keep the default range [-1.5, 3]
+#                             "lo,hi" -> uniform prior on [lo, hi] instead (e.g. "-1.9,1")
+# With both unset the TTE fit is identical to the operational one.
+# ---------------------------------------------------------------------------
+_TTE_SPECTRA_WITH_ALPHA_BOUNDS = ("band", "cpl_ep")
+_DEFAULT_ALPHA_BOUNDS = (-1.5, 3.0)  # astromodels Band alpha bounds = the operational prior range
+
+
+def _tte_spectrum_from_env() -> str:
+    s = os.getenv("MORGOTH_TTE_SPECTRUM", "").strip().lower()
+    return s or "band"
+
+
+def _alpha_bounds_from_env():
+    raw = os.getenv("MORGOTH_TTE_ALPHA_BOUNDS", "").strip()
+    if not raw:
+        return None
+    lo, hi = (float(x) for x in raw.split(","))
+    if not (-2.0 < lo < hi):
+        # alpha <= -2 has no nuFnu peak (xp undefined for Band / Cutoff_powerlaw_Ep)
+        raise ValueError(f"MORGOTH_TTE_ALPHA_BOUNDS must satisfy -2 < lo < hi, got {raw!r}")
+    return lo, hi
+
+
+def _set_param_bounds(param, lo, hi):
+    """Set param.min_value/max_value to [lo, hi] without ever leaving the current value outside
+    the bounds in between (astromodels checks value against the bounds on every change)."""
+    cur_lo, cur_hi = param.min_value, param.max_value
+    param.min_value = lo if cur_lo is None else min(lo, cur_lo)
+    param.max_value = hi if cur_hi is None else max(hi, cur_hi)
+    if not (lo <= param.value <= hi):
+        param.value = 0.5 * (lo + hi)
+    param.min_value = lo
+    param.max_value = hi
+
+
+def _prior_table(model):
+    """Plain-dict description of every model parameter: value, bounds, free/fixed, prior type and
+    prior bounds -- written next to the fit results so the priors actually used are on record."""
+    table = {}
+    for name, p in model.parameters.items():
+        row = dict(value=float(p.value), min=p.min_value, max=p.max_value, free=bool(p.free))
+        try:
+            if p.has_prior():
+                pr = p.prior
+                row["prior"] = type(pr).__name__
+                row["prior_params"] = {k: float(v.value) for k, v in pr.parameters.items()}
+        except Exception as e:  # provenance must never break a fit
+            row["prior"] = f"unavailable ({e})"
+        table[name] = row
+    return table
+
+
+def _git_commit_of_this_file() -> str:
+    try:
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        return subprocess.check_output(["git", "-C", here, "rev-parse", "HEAD"],
+                                       stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
+    except Exception:
+        return "unknown"
+
+
 def _id_to_name(i: int) -> str:
     if i <= 9:
         return f"n{i}"
@@ -484,8 +554,16 @@ class MultinestFitTTE(object):
 
         self._trigdat_file = trigdat_file
 
+        self._spectrum = _tte_spectrum_from_env()
+        self._alpha_bounds = _alpha_bounds_from_env()
+
         self._set_plugins()
-        self._define_model()
+        self._define_model(spectrum=self._spectrum)
+
+        if (not using_mpi) or rank == 0:
+            print(f"[morgoth] TTE spectrum={self._spectrum} alpha_bounds={self._alpha_bounds}")
+            for k, v in _prior_table(self._model).items():
+                print(f"[morgoth]   {k}: {v}")
 
     def _resolve_bkg(self):
         """
@@ -745,8 +823,12 @@ class MultinestFitTTE(object):
     def _define_model(self, spectrum="band"):
         """
         Define a Model for the fit
-        :param spectrum: Which spectrum type should be used (cpl, band, pl, sbpl or solar_flare)
+        :param spectrum: Which spectrum type should be used (cpl, cpl_ep, band, pl, sbpl or solar_flare)
         """
+        alpha_bounds = getattr(self, "_alpha_bounds", None)
+        if alpha_bounds is not None and spectrum not in _TTE_SPECTRA_WITH_ALPHA_BOUNDS:
+            raise ValueError(f"MORGOTH_TTE_ALPHA_BOUNDS is only supported for "
+                             f"{_TTE_SPECTRA_WITH_ALPHA_BOUNDS}, not spectrum={spectrum!r}")
         # data_list=comm.bcast(data_list, root=0)
         if spectrum == "cpl":
             # we define the spectral model
@@ -758,9 +840,29 @@ class MultinestFitTTE(object):
             # we define a point source model using the spectrum we just specified
             self._model = Model(PointSource("GRB_cpl_", 0.0, 0.0, spectral_shape=cpl))
 
+        elif spectrum == "cpl_ep":
+            # Cutoff power law parametrised by the nuFnu peak energy xp:
+            #   K (E/piv)^index exp(-(2+index) E / xp)
+            # = the low-energy branch of astromodels' Band, so this is Band with beta -> -inf.
+            # Priors on K, index, xp are matched to the "band" branch below.
+            cpl = Cutoff_powerlaw_Ep()
+            cpl.piv.value = 100.0          # same pivot as Band (astromodels default here is 1 keV)
+            cpl.piv.fix = True
+            cpl.K.max_value = 1e4          # default max (1e3) would cut the prior range below
+            cpl.K.prior = Log_uniform_prior(lower_bound=1e-5, upper_bound=1200)
+            lo, hi = alpha_bounds if alpha_bounds is not None else _DEFAULT_ALPHA_BOUNDS
+            _set_param_bounds(cpl.index, lo, hi)
+            cpl.index.set_uninformative_prior(Uniform_prior)
+            _set_param_bounds(cpl.xp, 10.0, 1e4)
+            cpl.xp.prior = Log_uniform_prior(lower_bound=10, upper_bound=1e4)
+
+            self._model = Model(PointSource("GRB_cplep", 0.0, 0.0, spectral_shape=cpl))
+
         elif spectrum == "band":
             band = Band()
             band.K.prior = Log_uniform_prior(lower_bound=1e-5, upper_bound=1200)
+            if alpha_bounds is not None:
+                _set_param_bounds(band.alpha, *alpha_bounds)
             band.alpha.set_uninformative_prior(Uniform_prior)
             band.xp.prior = Log_uniform_prior(lower_bound=10, upper_bound=1e4)
             band.beta.set_uninformative_prior(Uniform_prior)
@@ -810,7 +912,7 @@ class MultinestFitTTE(object):
                 PointSource("Solar_flare", 0.0, 0.0, spectral_shape=total)
             )
         else:
-            raise Exception("Use valid model type: cpl, pl, sbpl, band or solar_flare")
+            raise Exception("Use valid model type: cpl, cpl_ep, pl, sbpl, band or solar_flare")
 
     def fit(self):
         """
@@ -862,10 +964,31 @@ class MultinestFitTTE(object):
             if rank == 0:
                 self._bayes.restore_median_fit()
                 self._bayes.results.write_to(fit_result_path, overwrite=True)
+                self._write_prior_provenance(os.path.dirname(fit_result_path))
 
         else:
             self._bayes.restore_median_fit()
             self._bayes.results.write_to(fit_result_path, overwrite=True)
+            self._write_prior_provenance(os.path.dirname(fit_result_path))
+
+    def _write_prior_provenance(self, out_dir):
+        """Record the spectral model and priors actually used: tte_{version}_priors.json."""
+        try:
+            import json
+            rec = dict(
+                grb=self._grb_name, version=self._version,
+                spectrum=self._spectrum,
+                alpha_bounds=list(self._alpha_bounds) if self._alpha_bounds else None,
+                env={k: os.getenv(k) for k in ("MORGOTH_TTE_SPECTRUM", "MORGOTH_TTE_ALPHA_BOUNDS",
+                                               "MORGOTH_DRM_BACKEND_KIND")},
+                morgoth_commit=_git_commit_of_this_file(),
+                free_parameter_order=list(self._model.free_parameters.keys()),
+                parameters=_prior_table(self._model),
+            )
+            with open(os.path.join(out_dir, f"tte_{self._version}_priors.json"), "w") as f:
+                json.dump(rec, f, indent=2, default=str)
+        except Exception as e:  # provenance must never break a fit
+            print(f"[morgoth] WARNING: could not write prior provenance: {e}")
 
     def move_chains_dir(self):
         """
